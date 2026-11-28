@@ -55240,6 +55240,47 @@ var BEHAVIOURAL_DENY = [
   "**/.aider*"
 ];
 
+// src/classifiers/dependabot-safe/infer.ts
+var TAG = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(.*)$/;
+var LEVELS = ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"];
+var escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function tagPairs(message, name) {
+  const n = escapeRegExp(name);
+  const re = new RegExp(`(?:^|\\s)(?:Bumps ${n}|Updates \`${n}\`) from (\\S+) to (\\S+)`, "gm");
+  const pairs = /* @__PURE__ */ new Map();
+  for (const m of message.matchAll(re)) {
+    const from = (m[1] ?? "").replace(/\.$/, "");
+    const to = (m[2] ?? "").replace(/\.$/, "");
+    pairs.set(`${from}
+${to}`, [from, to]);
+  }
+  return [...pairs.values()];
+}
+function parseTag(tag) {
+  const m = TAG.exec(tag);
+  if (!m) return null;
+  const nums = [m[1], m[2], m[3]].filter((x) => x !== void 0).map(Number);
+  return { nums, suffix: m[4] ?? "" };
+}
+function inferDockerUpdateType(message, name) {
+  try {
+    const pairs = tagPairs(message, name);
+    if (pairs.length !== 1) return void 0;
+    const [from, to] = pairs[0];
+    if (from.includes("@") || to.includes("@")) return void 0;
+    const a = parseTag(from);
+    const b = parseTag(to);
+    if (!a || !b || a.nums.length !== b.nums.length || a.suffix !== b.suffix) return void 0;
+    for (let i = 0; i < a.nums.length; i++) {
+      if (b.nums[i] > a.nums[i]) return LEVELS[i];
+      if (b.nums[i] < a.nums[i]) return void 0;
+    }
+    return void 0;
+  } catch {
+    return void 0;
+  }
+}
+
 // src/classifiers/dependabot-safe/metadata.ts
 var import_yaml = __toESM(require_dist(), 1);
 var entrySchema = external_exports.looseObject({
@@ -55302,7 +55343,8 @@ var dependabotSafeConfigSchema = external_exports.strictObject({
   allowedUpdateTypes: external_exports.array(external_exports.enum(UPDATE_TYPES)).min(1),
   allowPreOneZero: external_exports.boolean().default(false),
   denyPackages: external_exports.array(external_exports.string().min(1)).default([]),
-  allowedFiles: external_exports.array(external_exports.string().min(1)).min(1)
+  allowedFiles: external_exports.array(external_exports.string().min(1)).min(1),
+  inferDockerUpdateType: external_exports.boolean().default(false)
 });
 var CATEGORY = "dependabot-safe";
 var MAX_LISTED = 10;
@@ -55311,8 +55353,16 @@ var inList = (login, list) => login !== null && list.some((l) => sameActor(login
 function pathsOf(f) {
   return f.previousPath && f.previousPath !== f.path ? [f.previousPath, f.path] : [f.path];
 }
+function withInferredTypes(deps, message) {
+  return deps.map((d) => {
+    if (d.updateType !== void 0) return d;
+    const updateType = inferDockerUpdateType(message, d.name);
+    return updateType === void 0 ? d : { ...d, updateType, inferred: true };
+  });
+}
 function describe3(d) {
-  const kind = [d.updateType?.replace(/^version-update:/, ""), d.type].filter(Boolean).join(", ");
+  const type = d.updateType?.replace(/^version-update:/, "");
+  const kind = [type && d.inferred ? `${type} inferred` : type, d.type].filter(Boolean).join(", ");
   return `${d.name} \u2192 ${d.version ?? "?"}${kind ? ` (${kind})` : ""}`;
 }
 var dependabotSafe = {
@@ -55327,6 +55377,7 @@ var dependabotSafe = {
     if (!inList(ctx.author, bots)) reasons.push(`PR author ${ctx.author || "(unknown)"} is not a Dependabot login`);
     if (!ctx.headRef.startsWith(cfg.branchPrefix)) reasons.push(`branch ${ctx.headRef} does not start with ${cfg.branchPrefix}`);
     const deps = [];
+    const inferTypes = cfg.inferDockerUpdateType && ctx.headRef.startsWith(`${cfg.branchPrefix}docker/`);
     if (ctx.commits.length === 0) reasons.push("no commits");
     for (const c of ctx.commits) {
       if (c.authorLogin === null) reasons.push(`commit ${short(c.sha)}: author has no GitHub login`);
@@ -55335,7 +55386,7 @@ var dependabotSafe = {
       else if (!inList(c.committerLogin, committers)) reasons.push(`commit ${short(c.sha)}: committed by ${c.committerLogin}`);
       const meta3 = parseDependabotMetadata(c.message);
       if (!meta3.ok) reasons.push(`commit ${short(c.sha)}: ${meta3.error}`);
-      else deps.push(...meta3.dependencies);
+      else deps.push(...inferTypes ? withInferredTypes(meta3.dependencies, c.message) : meta3.dependencies);
     }
     if (ctx.commits.length > 0 && deps.length === 0 && !reasons.some((r) => r.includes("updated-dependencies") || r.includes("metadata"))) {
       reasons.push("metadata lists no dependencies");
@@ -55587,14 +55638,24 @@ function truncate(s) {
   return s.length <= MAX_CHECK_TEXT ? s : s.slice(0, MAX_CHECK_TEXT) + "\n\n\u2026truncated";
 }
 var GitHubOps = class {
-  constructor(octokit, repo) {
+  constructor(octokit, repo, review) {
     this.octokit = octokit;
     this.repo = repo;
+    this.review = review;
   }
   octokit;
   repo;
+  review;
   /** The App's own login ("slug[bot]"), learned from the first check run we create. */
   self = null;
+  /** The client reviews are read and written with: the review identity if there is one, else the App. */
+  get reviewOctokit() {
+    return this.review?.octokit ?? this.octokit;
+  }
+  /** Who an approval must belong to for hall-pass to call it its own, and to dismiss it. */
+  get reviewLogin() {
+    return this.review ? this.review.login : this.self;
+  }
   get r() {
     return { owner: this.repo.owner, repo: this.repo.name };
   }
@@ -55689,19 +55750,20 @@ ${body}`;
   }
   // ---- reviews ---------------------------------------------------------
   async myApprovals(number4) {
-    if (!this.self) throw new Error("App identity unknown; refusing to touch reviews");
-    const reviews = await this.octokit.paginate(this.octokit.rest.pulls.listReviews, {
+    const login = this.reviewLogin;
+    if (!login) throw new Error("Reviewer identity unknown; refusing to touch reviews");
+    const reviews = await this.reviewOctokit.paginate(this.reviewOctokit.rest.pulls.listReviews, {
       ...this.r,
       pull_number: number4,
       per_page: 100
     });
-    return reviews.filter((r) => r.state === "APPROVED" && sameActor(r.user?.login, this.self));
+    return reviews.filter((r) => r.state === "APPROVED" && sameActor(r.user?.login, login));
   }
   /** Approve, unless we already have an approval on this exact head SHA. Returns true if it approved. */
   async approve(number4, headSha, body) {
     const mine = await this.myApprovals(number4);
     if (mine.some((r) => r.commit_id === headSha)) return false;
-    await this.octokit.rest.pulls.createReview({
+    await this.reviewOctokit.rest.pulls.createReview({
       ...this.r,
       pull_number: number4,
       commit_id: headSha,
@@ -55710,11 +55772,11 @@ ${body}`;
     });
     return true;
   }
-  /** Dismiss every active approval hall-pass's App holds on this PR. Returns how many it dismissed. */
+  /** Dismiss every active approval hall-pass holds on this PR. Returns how many it dismissed. */
   async dismissApprovals(number4, message) {
     const mine = await this.myApprovals(number4);
     for (const r of mine) {
-      await this.octokit.rest.pulls.dismissReview({ ...this.r, pull_number: number4, review_id: r.id, message });
+      await this.reviewOctokit.rest.pulls.dismissReview({ ...this.r, pull_number: number4, review_id: r.id, message });
     }
     return mine.length;
   }
@@ -56030,8 +56092,24 @@ ${report(decision, dryRun, { timings: true })}` : ""].filter(Boolean).join("\n\n
 
 // src/main.ts
 var EVENTS = /* @__PURE__ */ new Set(["opened", "synchronize", "reopened", "ready_for_review"]);
+async function reviewIdentity(token) {
+  const octokit = getOctokit(token);
+  try {
+    const { data: me } = await octokit.rest.users.getAuthenticated();
+    return { octokit, login: me.login };
+  } catch (e) {
+    if (e.status === 403) {
+      throw new Error(
+        "review-token could not identify itself as a user. A GitHub App installation token cannot be used here \u2014 leave review-token unset to let the App review.",
+        { cause: e }
+      );
+    }
+    throw e;
+  }
+}
 async function main() {
   const token = getInput("github-token", { required: true });
+  const reviewToken = getInput("review-token");
   const configPath = getInput("config") || ".github/hall-pass.yml";
   const dryRun = getBooleanInput("dry-run");
   if (context2.eventName !== "pull_request" || !EVENTS.has(String(context2.payload.action))) {
@@ -56041,6 +56119,7 @@ async function main() {
     return;
   }
   const octokit = getOctokit(token);
+  const review = reviewToken ? await reviewIdentity(reviewToken) : void 0;
   const repo = { owner: context2.repo.owner, name: context2.repo.repo };
   const number4 = context2.payload.pull_request.number;
   const { data: pull } = await octokit.rest.pulls.get({ owner: repo.owner, repo: repo.name, pull_number: number4 });
@@ -56048,7 +56127,7 @@ async function main() {
     pull,
     repo,
     dryRun,
-    ops: new GitHubOps(octokit, repo),
+    ops: new GitHubOps(octokit, repo, review),
     loadConfig: (baseSha) => loadConfig(octokit, repo, baseSha, configPath, classifiers),
     buildContext: () => buildPrContext(octokit, repo, pull),
     log: core_exports
